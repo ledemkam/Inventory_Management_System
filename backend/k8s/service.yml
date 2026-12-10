@@ -1,0 +1,18 @@
+# Exposes the backend pods (deployment.yml) on the local machine.
+# NodePort: reachable at http://localhost:30080 on Docker Desktop Kubernetes
+# (on minikube: `minikube service inventory-backend --url`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-backend
+  labels:
+    app: inventory-backend
+spec:
+  type: NodePort
+  selector:
+    app: inventory-backend
+  ports:
+    - name: http
+      port: 8080        # port inside the cluster
+      targetPort: http  # containerPort 8080 of the Deployment
+      nodePort: 30080   # port on the host (range 30000-32767)

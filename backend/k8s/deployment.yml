@@ -1,0 +1,79 @@
+# Deployment of the Spring Boot backend, built from backend/Dockerfile.
+# Image: published to GHCR by .github/workflows/ci-backend.yml (tags `latest` and `sha-<commit>`).
+# For a locally built image instead: `docker build -t inventory-backend:local ./backend`,
+# then set `image: inventory-backend:local` and `imagePullPolicy: IfNotPresent`.
+#
+# Required secret (never committed), created once per cluster:
+#   kubectl create secret generic inventory-backend-secrets \
+#     --from-literal=DB_URL=jdbc:postgresql://host.docker.internal:5432/inventory \
+#     --from-literal=DB_USERNAME=... --from-literal=DB_PASSWORD=... \
+#     --from-literal=JWT_SECRET=... \
+#     --from-literal=CLOUDINARY_CLOUD_NAME=... --from-literal=CLOUDINARY_API_KEY=... \
+#     --from-literal=CLOUDINARY_API_SECRET=...
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-backend
+  labels:
+    app: inventory-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: inventory-backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: inventory-backend
+    spec:
+      containers:
+        - name: backend
+          image: ghcr.io/ledemkam/inventory-backend:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080   # EXPOSE 8080 in the Dockerfile
+          env:
+            # Already the Dockerfile default; stated here so the manifest is explicit.
+            - name: SPRING_PROFILES_ACTIVE
+              value: production
+            - name: CORS_ALLOWED_ORIGINS
+              value: http://localhost:3000,http://localhost:5173,http://localhost:4200
+          # DB_URL, DB_USERNAME, DB_PASSWORD, JWT_SECRET, CLOUDINARY_* (see header).
+          envFrom:
+            - secretRef:
+                name: inventory-backend-secrets
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              # The JVM sizes its heap to 75% of this (MaxRAMPercentage in the Dockerfile).
+              memory: 1Gi
+          # Actuator probes (management.endpoint.health.probes.enabled in application.yaml).
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30   # up to 150 s for Spring Boot + Flyway to start
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            runAsNonRoot: true     # the image runs as user `spring`
+            allowPrivilegeEscalation: false

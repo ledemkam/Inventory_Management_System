@@ -36,6 +36,7 @@ returns to suppliers) and user management with JWT authentication and roles.
 - [Testing and quality](#testing-and-quality)
 - [CI/CD pipeline](#cicd-pipeline)
 - [Deployment (Docker)](#deployment-docker)
+- [Deployment (Kubernetes)](#deployment-kubernetes)
 
 ---
 
@@ -68,6 +69,7 @@ returns to suppliers) and user management with JWT authentication and roles.
 | Quality              | JaCoCo (80% line coverage gate, build-breaking)                                                            |
 | CI/CD                | GitHub Actions (tests + coverage gate, Docker image to GHCR, deploy to Render)                             |
 | Containers           | Docker (multi-stage build, JRE 21, non-root user), Docker Compose for development                          |
+| Orchestration        | **Kubernetes** (Deployment with Actuator probes, NodePort Service, Secret for credentials)                 |
 
 ## Architecture
 
@@ -322,6 +324,87 @@ The API runs on Render as a web service deployed from the GHCR image:
 - **Database**: Render PostgreSQL. Render gives a `postgresql://user:password@host/db` URL; the app
   expects the JDBC form in `DB_URL` (`jdbc:postgresql://host:5432/db`) with `DB_USERNAME` / `DB_PASSWORD`
   set separately.
+
+## Deployment (Kubernetes)
+
+The manifests in [`backend/k8s/`](backend/k8s) run the same Docker image on a Kubernetes cluster (target: Kubernetes in
+Docker Desktop).
+
+| File                                           | Resource     | What it does                                                                                                                                                      |
+|------------------------------------------------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [`deployment.yml`](backend/k8s/deployment.yml) | `Deployment` | Runs `ghcr.io/ledemkam/inventory-backend:latest` on port 8080 with the `production` profile, zero-downtime rolling updates, CPU/memory limits and Actuator probes |
+| [`service.yml`](backend/k8s/service.yml)       | `Service`    | `NodePort` exposing the API on the host at <http://localhost:30080>                                                                                               |
+
+```mermaid
+flowchart LR
+    Client([Client]) -->|localhost:30080| Svc[Service<br/>inventory-backend<br/>NodePort]
+    Svc -->|8080| Pod[Pod<br/>inventory-backend]
+    Secret[(Secret<br/>inventory-backend-secrets)] -.->|env vars| Pod
+    Pod -->|host.docker.internal:5432| DB[(PostgreSQL<br/>Docker Compose)]
+    Pod --> Cloudinary[(Cloudinary)]
+```
+
+Probes: the startup probe allows up to 150 s for Spring Boot and Flyway to start, then
+`/actuator/health/liveness` restarts a stuck container and `/actuator/health/readiness` keeps traffic away
+from a pod that is not ready. The memory limit (1 Gi) also sizes the JVM heap (`MaxRAMPercentage=75`).
+
+### 1. Prerequisites
+
+- Docker Desktop with **Kubernetes enabled** (*Settings → Kubernetes → Enable Kubernetes*), then:
+
+  ```bash
+  kubectl config use-context docker-desktop
+  kubectl get nodes          # docker-desktop   Ready
+  ```
+
+- PostgreSQL running (`cd backend && docker compose up -d postgres`). From a pod, `localhost` is the pod
+  itself: the database on the host machine is reached through `host.docker.internal`.
+
+> If `kubectl` fails with `x509: certificate signed by unknown authority` and the certificate issuer is your
+> antivirus (e.g. *Norton Web/Mail Shield*), the antivirus is intercepting HTTPS traffic to the local
+> cluster: add an exclusion for `kubectl.exe` / `127.0.0.1` or disable encrypted-connection scanning.
+
+### 2. Create the Secret (once per cluster)
+
+Credentials are never stored in the manifests: the Deployment reads them from the
+`inventory-backend-secrets` Secret.
+
+```powershell
+kubectl create secret generic inventory-backend-secrets `
+  --from-literal=DB_URL=jdbc:postgresql://host.docker.internal:5432/inventory `
+  --from-literal=DB_USERNAME=<user> `
+  --from-literal=DB_PASSWORD=<password> `
+  --from-literal=JWT_SECRET='<at least 32 characters>' `
+  --from-literal=JWT_EXPIRATION=86400000 `
+  --from-literal=CLOUDINARY_CLOUD_NAME=<cloud name> `
+  --from-literal=CLOUDINARY_API_KEY=<api key> `
+  --from-literal=CLOUDINARY_API_SECRET='<api secret>'
+```
+
+(On bash, replace the trailing `` ` `` with `\`.) Generate a JWT secret in PowerShell with
+`[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }))` or with
+`openssl rand -base64 48`.
+To change a value: `kubectl delete secret inventory-backend-secrets`, then create it again.
+
+### 3. Deploy and check
+
+```bash
+kubectl apply -f backend/k8s/
+kubectl get pods -w                                   # wait for READY 1/1
+kubectl logs -f deployment/inventory-backend          # application logs
+curl http://localhost:30080/actuator/health           # {"status":"UP"}
+```
+
+The API is then available at <http://localhost:30080/api/v1>.
+
+| Task                          | Command                                                |
+|-------------------------------|--------------------------------------------------------|
+| Deploy the latest image again | `kubectl rollout restart deployment/inventory-backend` |
+| Inspect a failing pod         | `kubectl describe pod -l app=inventory-backend`        |
+| Remove everything             | `kubectl delete -f backend/k8s/`                       |
+
+To run a locally built image instead of GHCR: `docker build -t inventory-backend:local ./backend`, then set
+`image: inventory-backend:local` and `imagePullPolicy: IfNotPresent` in `deployment.yml`.
 
 ---
 
